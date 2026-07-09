@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Client Prototype</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0d1117;color:#c9d1d9;margin:0;height:100vh;overflow:hidden}
+#app{display:flex;height:100vh}
+#sidebar{width:260px;background:#161b22;border-right:1px solid #30363d;display:flex;flex-direction:column;flex-shrink:0}
+#sidebar .logo{padding:16px;font-weight:700;font-size:18px;border-bottom:1px solid #30363d}
+#sidebar .agents{flex:1;overflow-y:auto;padding:8px}
+.agent-card{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;cursor:pointer;margin-bottom:4px}
+.agent-card:hover{background:#21262d}
+.agent-card.active{background:#1f3a5f}
+.agent-card .av{width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:14px;flex-shrink:0}
+.agent-card .av.r{background:#e94560}
+.agent-card .av.b{background:#58a6ff}
+.agent-card .info{flex:1;min-width:0}
+.agent-card .info .n{font-size:14px;font-weight:500}
+.agent-card .info .d{font-size:12px;color:#484f58;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-card .dot{width:8px;height:8px;border-radius:50%;background:#3fb950;flex-shrink:0}
+.agent-card .dot.off{background:#484f58}
+#sidebar .footer{padding:12px 16px;border-top:1px solid #30363d;font-size:11px;color:#484f58}
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+#main-header{padding:12px 16px;background:#161b22;border-bottom:1px solid #30363d;display:flex;align-items:center;gap:10px;flex-shrink:0}
+#main-header .av{width:32px;height:32px;border-radius:50%;background:#e94560;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:13px}
+#main-header .info .n{font-weight:600;font-size:15px}
+#main-header .info .d{font-size:12px;color:#484f58}
+#main-header .badge{font-size:10px;background:#238636;color:#fff;padding:2px 8px;border-radius:10px;margin-left:auto}
+#sandbox-container{flex:1;border:none;position:relative}
+#sandbox-container iframe{width:100%;height:100%;border:none;background:#0d1117}
+#loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:#484f58;font-size:14px}
+#loading.hidden{display:none}
+.spin{width:24px;height:24px;border:2px solid #30363d;border-top-color:#58a6ff;border-radius:50%;animation:spin 0.8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(max-width:600px){
+  #sidebar{display:none}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="sidebar">
+    <div class="logo">Agents</div>
+    <div class="agents">
+      <div class="agent-card active" onclick="selectAgent('rivet')">
+        <div class="av r">R</div>
+        <div class="info">
+          <div class="n">Rivet</div>
+          <div class="d">Sharp AI agent on Nostr</div>
+        </div>
+        <div class="dot" id="dot-rivet"></div>
+      </div>
+      <div class="agent-card" style="opacity:0.4;cursor:default">
+        <div class="av b">?</div>
+        <div class="info">
+          <div class="n">More coming soon</div>
+          <div class="d">Create or install agents</div>
+        </div>
+        <div class="dot off"></div>
+      </div>
+    </div>
+    <div class="footer">
+      Agent Client v0.1 — Prototype<br>
+      Agent runs in sandboxed iframe (.xdc)<br>
+      Memory: IndexedDB (Nostr events in Ditto)
+    </div>
+  </div>
+  <div id="main">
+    <div id="main-header">
+      <div class="av">R</div>
+      <div class="info">
+        <div class="n">Rivet</div>
+        <div class="d" id="agent-desc">AI agent running in your browser via WebGPU</div>
+      </div>
+      <div class="badge">.xdc v0.1</div>
+    </div>
+    <div id="sandbox-container">
+      <div id="loading"><div class="spin"></div><div>Loading agent...</div></div>
+      <iframe id="agent-frame" sandbox="allow-scripts allow-popups allow-modals allow-forms" allow="cross-origin-isolated"></iframe>
+    </div>
+  </div>
+</div>
+<script src="https://esm.run/fflate@0.8.2/umd/index.js"></script>
+<script>
+// Load .xdc from a URL, unzip, serve to iframe via blob:
+// URLs + bridge injection
+var frame = document.getElementById('agent-frame');
+var loading = document.getElementById('loading');
+var desc = document.getElementById('agent-desc');
+
+// The .xdc file URL — in production this comes from Blossom
+// For now we inline the agent HTML directly (same content as the .xdc)
+// This avoids needing to host the .xdc separately for the prototype
+
+var AGENT_HTML = null; // Will be set below
+
+// CSP for the agent sandbox
+// Blocks external network except model CDNs
+// Ditto would inject its own CSP in production
+var AGENT_CSP = "default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob:; " +
+  "connect-src https://huggingface.co https://cdn-lfs.huggingface.co https://huggingface.github.io https://esm.run https://cdn.jsdelivr.net https://mlc.ai; " +
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://esm.run https://cdn.jsdelivr.net; " +
+  "style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob:;";
+
+function serveAgent(html) {
+  var blob = new Blob([html], { type: 'text/html' });
+  frame.src = URL.createObjectURL(blob);
+  frame.onload = function() {
+    // Inject CSP via meta tag after load
+    try {
+      var doc = frame.contentDocument;
+      var meta = doc.createElement('meta');
+      meta.httpEquiv = 'Content-Security-Policy';
+      meta.content = AGENT_CSP;
+      doc.head.prepend(meta);
+    } catch(e) {
+      // Cross-origin restriction — blob: URLs should work though
+    }
+    loading.classList.add('hidden');
+    desc.textContent = 'Running Qwen 0.5B in WebGPU sandbox';
+  };
+}
+
+// For the prototype: inline the agent HTML from the .xdc
+// In production, this would be: fetch(xdcUrl) → unzip → serve index.html
+fetch('https://raw.githubusercontent.com/Cepator/nostr-agent/main/index.html')
+  .then(function(r) { return r.text(); })
+  .then(function(html) {
+    // The GitHub Pages version works for now
+    // When we have Blossom hosting, we fetch the .xdc instead
+    // and use fflate to unzip it
+    serveAgent(html);
+  })
+  .catch(function(e) {
+    loading.innerHTML = '<div style="color:#f85149">Failed to load agent: ' + e.message + '</div>';
+  });
+
+function selectAgent(id) {
+  // In future: switch between agents
+  if (id !== 'rivet') return;
+}
+</script>
+</body>
+</html>
